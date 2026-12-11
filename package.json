@@ -1,0 +1,49 @@
+{
+  "name": "local-docs-ai",
+  "version": "0.1.0",
+  "description": "Ask questions about your PDF, Word and text files in Arabic or English, fully on your own machine. Answers cite the file and passage, or say the answer is not in your documents.",
+  "keywords": [
+    "rag",
+    "local-llm",
+    "ollama",
+    "llama.cpp",
+    "arabic",
+    "document-qa",
+    "pdf",
+    "docx",
+    "offline",
+    "privacy",
+    "citations",
+    "openai-compatible",
+    "bm25",
+    "embeddings",
+    "bge-m3"
+  ],
+  "type": "module",
+  "private": true,
+  "license": "MIT",
+  "author": "malik7mb7",
+  "homepage": "https://github.com/malik7mb7/local-docs-ai#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/malik7mb7/local-docs-ai.git"
+  },
+  "bin": {
+    "local-docs-ai": "bin/local-docs-ai.js"
+  },
+  "exports": {
+    ".": "./src/index.js"
+  },
+  "files": [
+    "bin/",
+    "src/"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "test": "node --test",
+    "demo": "node examples/demo.js",
+    "readme:check": "node scripts/readme-check.mjs README.md"
+  }
+}
