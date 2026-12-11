@@ -133,7 +133,7 @@ export function paragraphsFromMarkdown(text) {
   return out;
 }
 
-const NAMED_ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", shy: "", rlm: "", lrm: "", zwnj: "‌", zwj: "‍" };
+const NAMED_ENTITIES = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", shy: "", rlm: "", lrm: "", zwnj: "\u200C", zwj: "\u200D" };
 
 export function decodeEntities(text) {
   return String(text).replace(/&(#x[0-9a-f]{1,8}|#\d{1,8}|[a-z]{1,32});/gi, (m, e) => {
@@ -325,7 +325,8 @@ export function paragraphsFromDocx(buf) {
           if (top) top.style = ATTR_VAL(raw, "w:val") ?? "";
           break;
         case "w:outlinelvl":
-          if (top && /^\d+$/.test(ATTR_VAL(raw, "w:val") ?? "")) top.outline = true;
+          // Levels 0-8 are heading levels; 9 means body text.
+          if (top && /^[0-8]$/.test(ATTR_VAL(raw, "w:val") ?? "")) top.outline = true;
           break;
       }
       return end;

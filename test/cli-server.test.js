@@ -4,9 +4,12 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { request } from "node:http";
 import { once } from "node:events";
 import { join } from "node:path";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { main, parseArgs, settings } from "../bin/local-docs-ai.js";
 import { createApp, checkBinding } from "../src/server.js";
+import { PAGE_SCRIPT, PAGE_STYLE } from "../src/page.js";
+import { createHash } from "node:crypto";
 import { buildIndex, saveIndex } from "../src/index-store.js";
 import { extractFile } from "../src/extract.js";
 import { capture, DOCS, fakeModelServer, removeDir, sourcesIn, tempDir, writeFiles } from "./helpers.js";
@@ -32,6 +35,7 @@ test("parseArgs and settings: values, flags, errors", () => {
   assert.throws(() => parseArgs(["--nope"]), /Unknown option/);
   assert.throws(() => parseArgs(["--json=1"]), /takes no value/);
   assert.throws(() => parseArgs(["--url"]), /needs a value/);
+  assert.deepEqual(parseArgs(["serve", "--public-origin", "https://a.example", "--public-origin=https://b.example"]).opts["public-origin"], ["https://a.example", "https://b.example"]);
   const s = settings({ provider: "openai", "chat-model": "m" }, { LOCAL_DOCS_AI_API_KEY: "k" });
   assert.equal(s.chat.url, "http://127.0.0.1:8080/v1");
   assert.equal(s.apiKey, "k");
@@ -89,7 +93,7 @@ test("CLI: refuses non-local servers, warns with --allow-remote, reports usage e
   assert.equal((await run(["frobnicate"])).code, 2);
   assert.equal((await run([])).code, 2);
   assert.equal((await run(["--help"])).code, 0);
-  assert.equal((await run(["-v"])).out, "0.1.0\n");
+  assert.equal((await run(["-v"])).out, `${JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version}\n`);
   writeFiles(join(idx, "..", "empty"), { "photo.jpg": "x" });
   await run(["index", join(idx, "..", "empty"), "--index", join(idx, "..", "empty-idx")]);
   const empty = await run(["ask", "anything", "--index", join(idx, "..", "empty-idx"), "--chat-model", "x"]);
@@ -97,6 +101,9 @@ test("CLI: refuses non-local servers, warns with --allow-remote, reports usage e
   assert.match(empty.out, /The index is empty/);
   const remoteServe = await run(["serve", "--index", idx, "--url", "http://203.0.113.9:11434", "--chat-model", "x"]);
   assert.match(remoteServe.err, /refused/);
+  const badOrigin = await run(["serve", "--index", idx, "--chat-model", "x", "--public-origin", "docs.example.org"]);
+  assert.equal(badOrigin.code, 2);
+  assert.match(badOrigin.err, /--public-origin must be an address such as https:\/\/docs\.example\.org/);
   const noIndex = await run(["search", "x", "--index", join(idx, "none")]);
   assert.match(noIndex.err, /No index in .*Run "local-docs-ai index <folder>" first/);
 });
@@ -118,6 +125,35 @@ test("CLI: embeddings are kept on re-index and check reports both servers", asyn
   assert.equal(missing.code, 1);
   const dropped = await run(["index", docs, "--index", idx, "--no-embed"]);
   assert.match(dropped.out, /word search only/);
+});
+
+test("CLI: with the embedding server down, search and ask fall back to word search; --no-embed skips it", async (t) => {
+  const { docs, idx } = setup(t);
+  const embedServer = await fakeModelServer();
+  const built = await run(["index", docs, "--index", idx, "--embed-model", "bge-m3", "--url", embedServer.url]);
+  assert.match(built.out, /with embeddings \(bge-m3\)/);
+  const before = embedServer.requests.length;
+  const skipped = await run(["search", "laptop", "--index", idx, "--no-embed", "--json"]);
+  assert.equal(skipped.code, 0, skipped.err);
+  assert.equal(JSON.parse(skipped.out).usedEmbeddings, false);
+  assert.equal(embedServer.requests.length, before, "--no-embed sends nothing to the embedding server");
+  assert.equal(skipped.err, "");
+  await embedServer.close();
+
+  const down = await run(["search", "laptop", "--index", idx]);
+  assert.equal(down.code, 0, down.err);
+  assert.match(down.out, /^1\. policies\/returns\.md/);
+  assert.match(down.err, /^local-docs-ai: warning: the embedding server did not answer \(.+\)\. Using word search only\.\n$/);
+
+  const chat = await fakeModelServer({ reply: (m) => `Within 14 days [${sourcesIn(m)[0].id}].` });
+  t.after(() => chat.close());
+  const asked = await run(["ask", "How long to return a laptop?", "--index", idx, "--chat-url", chat.url, "--chat-model", "llama-test", "--json"]);
+  assert.equal(asked.code, 0, asked.err);
+  const result = JSON.parse(asked.out);
+  assert.equal(result.status, "answered");
+  assert.equal(result.usedEmbeddings, false);
+  assert.match(result.embeddingError, /.+/);
+  assert.match(asked.err, /Using word search only/);
 });
 
 test("the command runs as a program", () => {
@@ -170,6 +206,14 @@ test("serve: page with a strict CSP, ask and search over JSON", async (t) => {
   assert.match(page.headers["content-security-policy"], /default-src 'none'; script-src 'sha256-[^']+'/);
   assert.equal(page.headers["x-content-type-options"], "nosniff");
   assert.doesNotMatch(page.text, /innerHTML|https?:\/\/(?!127)/, "no HTML injection sink, no external files");
+  assert.match(page.text, /<label for="question"[^>]*>/);
+  assert.match(page.text, /<label for="token"[^>]*>/);
+  assert.match(page.text, /<span lang="ar" dir="rtl">اسأل عن مستنداتك/);
+  assert.doesNotMatch(page.text, />OK</, "the token button says what it does");
+  const csp = page.headers["content-security-policy"];
+  const hash = (s) => createHash("sha256").update(s).digest("base64");
+  assert.ok(csp.includes(`'sha256-${hash(PAGE_SCRIPT)}'`) && csp.includes(`'sha256-${hash(PAGE_STYLE)}'`));
+  assert.ok(page.text.includes(`<script>${PAGE_SCRIPT}</script>`) && page.text.includes(`<style>${PAGE_STYLE}</style>`));
   const status = await http(port, { path: "/api/status" });
   assert.equal(status.json.files, 3);
   const asked = await http(port, { method: "POST", path: "/api/ask", headers: JSON_HEADERS, body: JSON.stringify({ question: "How long to return a laptop?" }) });
@@ -193,6 +237,34 @@ test("serve: refuses other Host names, form posts, big bodies and bad input", as
   assert.equal(evil.status, 403, "another site's page cannot call the API");
   const same = await http(port, { path: "/api/status", headers: { origin: `http://127.0.0.1:${port}` } });
   assert.equal(same.status, 200, "the page's own origin is allowed");
+});
+
+test("serve: behind an HTTPS reverse proxy the https origin of the same host is allowed", async (t) => {
+  const { port } = await startApp(t);
+  const body = JSON.stringify({ query: "laptop" });
+  const https = await http(port, { method: "POST", path: "/api/search", headers: { ...JSON_HEADERS, origin: `https://127.0.0.1:${port}` }, body });
+  assert.equal(https.status, 200, "TLS ends at the proxy and the Host header is kept");
+  const upper = await http(port, { method: "POST", path: "/api/search", headers: { ...JSON_HEADERS, origin: `HTTPS://LOCALHOST:${port}`, host: `localhost:${port}` }, body });
+  assert.equal(upper.status, 200, "scheme and host are compared without case");
+  for (const origin of [`https://evil.example`, `https://127.0.0.1:${port + 1}`, `ftp://127.0.0.1:${port}`, "null", "not a url"]) {
+    const r = await http(port, { method: "POST", path: "/api/search", headers: { ...JSON_HEADERS, origin }, body });
+    assert.equal(r.status, 403, origin);
+  }
+});
+
+test("serve: --public-origin allows the proxy's own address, and only that", async (t) => {
+  const { port } = await startApp(t, { publicOrigins: ["https://docs.office.example"] });
+  const body = JSON.stringify({ query: "laptop" });
+  const kept = await http(port, { method: "POST", path: "/api/search", headers: { ...JSON_HEADERS, origin: "https://docs.office.example" }, body });
+  assert.equal(kept.status, 200, "nginx default: Host is the upstream address");
+  const host = await http(port, { method: "POST", path: "/api/search", headers: { ...JSON_HEADERS, origin: "https://docs.office.example", host: "docs.office.example" }, body });
+  assert.equal(host.status, 200, "proxy_set_header Host $host");
+  assert.equal((await http(port, { headers: { host: "docs.office.example" } })).status, 200, "the page loads through the proxy");
+  assert.equal((await http(port, { method: "POST", path: "/api/search", headers: { ...JSON_HEADERS, origin: "http://docs.office.example" }, body })).status, 403, "another scheme");
+  assert.equal((await http(port, { method: "POST", path: "/api/search", headers: { ...JSON_HEADERS, origin: "https://evil.example" }, body })).status, 403);
+  assert.equal((await http(port, { headers: { host: "evil.example" } })).status, 403);
+  assert.throws(() => createApp({ indexDir: "x", publicOrigins: ["docs.office.example"] }), /--public-origin/);
+  assert.throws(() => createApp({ indexDir: "x", publicOrigins: ["https://docs.office.example/path"] }), /--public-origin/);
 });
 
 test("serve: a token is required off this machine and checked on every API call", async (t) => {

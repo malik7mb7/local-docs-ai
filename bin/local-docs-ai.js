@@ -2,17 +2,17 @@
 // local-docs-ai command line. Run with --help.
 
 import { once } from "node:events";
-import { realpathSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 import { ask, formatLocation, MESSAGES } from "../src/answer.js";
 import { buildIndex, DEFAULT_INDEX_DIR, indexPath, loadIndex, saveIndex } from "../src/index-store.js";
 import { DEFAULT_URLS, listModels, PROVIDERS } from "../src/models.js";
 import { checkUrl, LocalOnlyError, verifyUrl } from "../src/net.js";
 import { search } from "../src/search.js";
-import { createApp, DEFAULT_PORT } from "../src/server.js";
+import { checkPublicOrigins, createApp, DEFAULT_PORT } from "../src/server.js";
 import { clip, detectLanguage, safeText } from "../src/text.js";
 
-const VERSION = "0.1.0";
+export const VERSION = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 const EXIT = { ok: 0, error: 1, usage: 2, notFound: 3 };
 
 const HELP = `local-docs-ai ${VERSION}
@@ -34,7 +34,7 @@ Model servers:
   --chat-provider, --chat-url   Use a different server for chat
   --embed-model <name>          Embedding model for "index" (for example bge-m3). Optional
   --embed-provider, --embed-url Use a different server for embeddings
-  --no-embed                    Build the index without embeddings
+  --no-embed                    index: build without embeddings. search, ask, serve: use word search only
   --api-key-env <NAME>          Read a server key from this environment variable (default: LOCAL_DOCS_AI_API_KEY)
   --allow-lan                   Allow a model server on your local network (for example a NAS)
   --allow-remote                Allow any model server. Your documents will leave this machine
@@ -50,6 +50,8 @@ Other options:
   --host <address>              Address for "serve" (default: 127.0.0.1)
   --port <n>                    Port for "serve" (default: ${DEFAULT_PORT})
   --token <secret>              Token for "serve" (or LOCAL_DOCS_AI_TOKEN). Needed when --host is not local
+  --public-origin <url>         For "serve" behind a reverse proxy: the address users open, such as
+                                https://docs.example.org. Can be given more than once
   --json                        Print JSON
   -h, --help                    Show this help
   -v, --version                 Show the version
@@ -57,10 +59,13 @@ Other options:
 Exit codes: 0 done, 1 error, 2 wrong usage, 3 the answer is not in your documents.
 `;
 
+// Options that may be given more than once; their values are collected in a list.
+const LISTS = new Set(["public-origin"]);
 const FLAGS = new Set(["allow-lan", "allow-remote", "json", "no-embed", "rebuild", "help", "version"]);
 const VALUES = new Set([
   "provider", "url", "chat-model", "chat-provider", "chat-url", "embed-model", "embed-provider", "embed-url", "api-key-env",
   "timeout", "index", "top-k", "min-similarity", "chunk-chars", "pdftotext", "host", "port", "token",
+  ...LISTS,
 ]);
 
 class UsageError extends Error {}
@@ -86,7 +91,8 @@ export function parseArgs(argv) {
           value = argv[++i];
           if (value === undefined || value.startsWith("--")) throw new UsageError(`--${name} needs a value`);
         }
-        opts[name] = value;
+        if (LISTS.has(name)) (opts[name] ??= []).push(value);
+        else opts[name] = value;
       } else throw new UsageError(`Unknown option --${name}. Run local-docs-ai --help`);
     } else args.push(a);
   }
@@ -140,6 +146,7 @@ export function settings(opts, env = process.env) {
     chunkChars: number(opts, "chunk-chars", { min: 200, max: 20_000 }),
     pdftotext: opts.pdftotext,
     json: Boolean(opts.json),
+    useEmbeddings: !opts["no-embed"],
   };
 }
 
@@ -193,7 +200,8 @@ async function cmdSearch(args, opts, s, io) {
   if (!query) throw new UsageError('Give the words to search for: local-docs-ai search "<words>"');
   const index = await requireIndex(s);
   const lang = detectLanguage(query);
-  const { hits, usedEmbeddings } = await search(index, query, { topK: s.topK, minSimilarity: s.minSimilarity, embedding: s.embedOverride, apiKey: s.apiKey, policy: s.policy });
+  const { hits, usedEmbeddings, embeddingError } = await search(index, query, { topK: s.topK, minSimilarity: s.minSimilarity, embedding: s.embedOverride, apiKey: s.apiKey, policy: s.policy, useEmbeddings: s.useEmbeddings });
+  warnEmbedding(embeddingError, io.err);
   if (s.json) {
     print(io.out, JSON.stringify({ usedEmbeddings, hits: hits.map((h) => ({ file: index.files[h.chunk.file].display, location: formatLocation(h.chunk, lang), score: Number(h.score.toFixed(4)), matchedTerms: h.matched, similarity: h.similarity === null ? null : Number(h.similarity.toFixed(4)), text: safeText(h.chunk.text) })) }, null, 2));
     return hits.length ? EXIT.ok : EXIT.notFound;
@@ -230,7 +238,11 @@ export function formatAnswer(result) {
 }
 
 function askOptions(s) {
-  return { topK: s.topK, minSimilarity: s.minSimilarity, embedding: s.embedOverride, apiKey: s.apiKey, policy: s.policy, chat: s.chat };
+  return { topK: s.topK, minSimilarity: s.minSimilarity, embedding: s.embedOverride, apiKey: s.apiKey, policy: s.policy, chat: s.chat, useEmbeddings: s.useEmbeddings };
+}
+
+function warnEmbedding(error, err) {
+  if (error) print(err, `local-docs-ai: warning: the embedding server did not answer (${safeText(error)}). Using word search only.`);
 }
 
 async function cmdAsk(args, opts, s, io) {
@@ -239,6 +251,7 @@ async function cmdAsk(args, opts, s, io) {
   if (!s.chat.model) throw new UsageError("No chat model. Pass --chat-model <name> or set LOCAL_DOCS_AI_CHAT_MODEL.");
   const index = await requireIndex(s);
   const result = await ask(index, question, askOptions(s));
+  warnEmbedding(result.embeddingError, io.err);
   print(io.out, s.json ? JSON.stringify(result, null, 2) : formatAnswer(result));
   if (result.status === "empty_index") return EXIT.error;
   return result.status === "answered" ? EXIT.ok : EXIT.notFound;
@@ -299,7 +312,13 @@ async function cmdServe(args, opts, s, io, env) {
   const token = opts.token ?? env.LOCAL_DOCS_AI_TOKEN ?? null;
   if (!s.chat.model) throw new UsageError("No chat model. Pass --chat-model <name> or set LOCAL_DOCS_AI_CHAT_MODEL.");
   checkUrl(s.chat.url, s.policy);
-  const server = createApp({ indexDir: s.indexDir, host, token, askOptions: askOptions(s), onError: (e) => print(io.err, `error: ${e.message}`) });
+  let publicOrigins;
+  try {
+    publicOrigins = checkPublicOrigins(opts["public-origin"] ?? []);
+  } catch (e) {
+    throw new UsageError(e.message);
+  }
+  const server = createApp({ indexDir: s.indexDir, host, token, publicOrigins, askOptions: askOptions(s), onError: (e) => print(io.err, `error: ${e.message}`) });
   server.listen(port, host);
   await once(server, "listening");
   const address = server.address();

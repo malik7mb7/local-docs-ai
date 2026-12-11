@@ -34,13 +34,13 @@ test("English terms: lower case, plurals and stop words", () => {
 });
 
 test("safeText removes terminal escapes, control characters and bidi overrides", () => {
-  assert.equal(safeText("ok\x1b[31mred\x1b[0m‮evil\x07\r\nline"), "okredevil\nline");
+  assert.equal(safeText("ok\x1b[31mred\x1b[0m\u202Eevil\x07\r\nline"), "okredevil\nline");
   assert.equal(safeText("\x1b]8;;http://x\x07link\x1b]8;;\x07"), "link");
   assert.equal(clip("one two three four", 9), "one two…");
 });
 
 test("decodeText: UTF-8, BOMs, UTF-16 and old Arabic Windows-1256 files", () => {
-  assert.equal(decodeText(Buffer.from("﻿سلام", "utf8")), "سلام");
+  assert.equal(decodeText(Buffer.from("\uFEFFسلام", "utf8")), "سلام");
   assert.equal(decodeText(Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("سلام", "utf16le")])), "سلام");
   const be = Buffer.from("سلام", "utf16le").swap16();
   assert.equal(decodeText(Buffer.concat([Buffer.from([0xfe, 0xff]), be])), "سلام");
@@ -78,6 +78,14 @@ test("docx: paragraphs, headings and paragraph numbers", () => {
   assert.deepEqual(p.map((x) => x.text), ["الإجازات", "مدة الإجازة 21 يوماً.", "Tom & Jerry <3"]);
   assert.equal(p[1].heading, "الإجازات");
   assert.equal(p[1].para, 2);
+});
+
+test("docx: outline levels 0 to 8 mark a heading, level 9 is body text", () => {
+  const para = (lvl, text) => `<w:p><w:pPr><w:outlineLvl w:val="${lvl}"/></w:pPr><w:r><w:t>${text}</w:t></w:r></w:p>`;
+  const xml = `<?xml version="1.0" encoding="UTF-8"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${para(0, "Leave")}<w:p><w:r><w:t>Annual leave is 21 days.</w:t></w:r></w:p>${para(9, "Body text at level 9.")}<w:p><w:r><w:t>Sick leave needs a note.</w:t></w:r></w:p>${para(8, "Pay")}<w:p><w:r><w:t>Salaries are paid monthly.</w:t></w:r></w:p></w:body></w:document>`;
+  const p = paragraphsFromDocx(zip({ "[Content_Types].xml": "<Types/>", "word/document.xml": xml }));
+  assert.equal(p.find((x) => x.text === "Sick leave needs a note.").heading, "Leave");
+  assert.equal(p.find((x) => x.text === "Salaries are paid monthly.").heading, "Pay");
 });
 
 test("docx: damaged, encrypted and oversized files are refused with a reason", () => {
@@ -138,4 +146,10 @@ test("model helpers: thinking is removed, vectors are scaled to length 1", () =>
   const v = unit([3, 4]);
   assert.ok(Math.abs(v[0] - 0.6) < 1e-6 && Math.abs(v[1] - 0.8) < 1e-6);
   assert.throws(() => unit([0, 0]), /empty or invalid/);
+});
+
+test("terms of a missing value are empty, numbers are text", () => {
+  assert.deepEqual(terms(undefined), []);
+  assert.deepEqual(terms(null), []);
+  assert.deepEqual(terms(21), ["21"]);
 });

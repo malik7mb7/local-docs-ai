@@ -110,6 +110,22 @@ const CITATION_GROUP = /\[\s*((?:S|s)\s*\d+(?:\s*[,،;]\s*(?:S|s)?\s*\d+)*)\s*\]
 const CITATION_ONLY = /^(\[S\d+\])+[.!?؟؛,،]*$/;
 const HAS_CITATION = /\[S\d+\]/;
 
+// A full stop that does not end a sentence: a list number ("1." "2)"), a title or short form
+// ("Dr." "e.g." "No."), or a single letter ("A.").
+const LIST_MARKER = /^\d{1,3}[.)]$/;
+const ABBREVIATION = /(?:^|[\s(,;:])(?:dr|mr|mrs|ms|prof|st|no|nos|vs|fig|e\.g|i\.e|[a-z])\.$/i;
+
+/** Split a line into sentences after . ! ? ؟ ؛ and a space, but not after a list number or a short form, nor before a lower-case letter. */
+function sentencesOf(line) {
+  const out = [];
+  for (const piece of line.split(/(?<=[.!?؟؛])[ \t]+/)) {
+    const prev = out[out.length - 1];
+    if (prev !== undefined && (LIST_MARKER.test(prev.trim()) || ABBREVIATION.test(prev) || /^\p{Ll}/u.test(piece))) out[out.length - 1] = `${prev} ${piece}`;
+    else out.push(piece);
+  }
+  return out;
+}
+
 /**
  * Keep only sentences that carry a citation. A citation written after the full stop
  * ("... receipt. [S1]") belongs to the sentence before it. Returns { text, omitted }.
@@ -121,7 +137,7 @@ export function keepCitedSentences(text) {
   // sentence before it, and kept sentences stay on their own lines.
   const pieces = [];
   text.split("\n").forEach((line, n) => {
-    for (const piece of line.split(/(?<=[.!?؟؛])[ \t]+/)) {
+    for (const piece of sentencesOf(line)) {
       const p = piece.trim();
       if (!p) continue;
       if (CITATION_ONLY.test(p) && pieces.length) pieces[pieces.length - 1].text += ` ${p}`;
@@ -191,15 +207,18 @@ export async function ask(index, question, options = {}) {
   // Refuse a non-local chat server at once, not only when a question happens to match.
   checkUrl(options.chat?.url ?? DEFAULT_URLS[options.chat?.provider ?? "ollama"], options.policy);
   if (!index || index.chunks.length === 0) return { status: "empty_index", language: lang, message: m.emptyIndex, citations: [], warnings: [] };
-  const { hits } = await search(index, question, {
+  const { hits, usedEmbeddings, embeddingError } = await search(index, question, {
     topK: options.topK,
     minSimilarity: options.minSimilarity,
     minTermShare: options.minTermShare,
     embedding: options.embedding,
     apiKey: options.embedApiKey ?? options.apiKey,
     policy: options.policy,
+    useEmbeddings: options.useEmbeddings,
   });
-  if (hits.length === 0) return { status: "not_found", reason: "no_match", language: lang, message: m.notFound, citations: [], warnings: [] };
+  // How the passages were found: with embeddings, or with words only (and why).
+  const how = { usedEmbeddings, ...(embeddingError ? { embeddingError } : {}) };
+  if (hits.length === 0) return { status: "not_found", reason: "no_match", language: lang, message: m.notFound, citations: [], warnings: [], ...how };
 
   const used = fitSources(hits, options.maxContextChars ?? 6000);
   const sources = used.map((h, i) => ({
@@ -214,11 +233,11 @@ export async function ask(index, question, options = {}) {
     .map((s) => ({ id: s.id, file: s.file, location: s.location, message: m.injection }));
   const reply = await chat(buildMessages(question, sources, lang), { ...options.chat, policy: options.policy });
   const parsed = parseReply(reply, sources.map((s) => s.id));
-  if (!parsed.found) return { status: "not_found", reason: parsed.reason, language: lang, message: m.notFound, citations: [], warnings };
+  if (!parsed.found) return { status: "not_found", reason: parsed.reason, language: lang, message: m.notFound, citations: [], warnings, ...how };
 
   const citations = parsed.cited.map((id) => {
     const s = sources.find((x) => x.id === id);
     return { id, file: s.file, location: s.location, page: s.chunk.page, lineStart: s.chunk.lineStart, lineEnd: s.chunk.lineEnd, heading: s.chunk.heading, text: safeText(s.text) };
   });
-  return { status: "answered", language: lang, answer: parsed.text, omittedSentences: parsed.omitted, citations, warnings };
+  return { status: "answered", language: lang, answer: parsed.text, omittedSentences: parsed.omitted, citations, warnings, ...how };
 }

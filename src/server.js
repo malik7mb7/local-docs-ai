@@ -38,13 +38,45 @@ export function checkBinding(host, token) {
 }
 
 /**
- * Create the server (not yet listening).
- * options: { indexDir, host, token, askOptions, onError }
+ * Check the addresses given with --public-origin: "https://name[:port]" or "http://name[:port]", nothing more.
+ * Returns the origins in lower case, as a browser sends them.
  */
-export function createApp({ indexDir, host = "127.0.0.1", token = null, askOptions = {}, onError = () => {} } = {}) {
+export function checkPublicOrigins(list = []) {
+  return list.map((value) => {
+    let u;
+    try {
+      u = new URL(value);
+    } catch {
+      u = null;
+    }
+    const plain = u && (u.protocol === "https:" || u.protocol === "http:") && !u.username && !u.password && (u.pathname === "/" || u.pathname === "") && !u.search && !u.hash;
+    if (!plain || !/^https?:\/\/[^/?#]+\/?$/i.test(value)) throw new Error(`--public-origin must be an address such as https://docs.example.org (scheme and host, no path), not ${JSON.stringify(value)}`);
+    return u.origin.toLowerCase();
+  });
+}
+
+const lower = (s) => String(s ?? "").toLowerCase();
+
+/**
+ * Create the server (not yet listening).
+ * options: { indexDir, host, token, publicOrigins, askOptions, onError }
+ * publicOrigins: the addresses a reverse proxy serves the page at, such as "https://docs.example.org".
+ */
+export function createApp({ indexDir, host = "127.0.0.1", token = null, publicOrigins = [], askOptions = {}, onError = () => {} } = {}) {
   checkBinding(host, token);
   const tokenHash = token ? sha256(token) : null;
   const loopbackOnly = isLoopbackHost(host);
+  const allowedOrigins = new Set(checkPublicOrigins(publicOrigins));
+  const publicHosts = new Set([...allowedOrigins].map((o) => new URL(o).host));
+
+  // The page's own origin: the same host and port as the Host header, over http or over https
+  // (TLS can end at a reverse proxy that keeps Host), or one of the --public-origin addresses.
+  function originAllowed(origin, hostHeader) {
+    const o = lower(origin);
+    if (allowedOrigins.has(o)) return true;
+    const m = o.match(/^(https?):\/\/([^/?#]+)$/);
+    return Boolean(m) && m[2] === lower(hostHeader);
+  }
   const csp = [
     "default-src 'none'",
     `script-src 'sha256-${b64hash(PAGE_SCRIPT)}'`,
@@ -124,13 +156,13 @@ export function createApp({ indexDir, host = "127.0.0.1", token = null, askOptio
     try {
       // A page on another site must not reach this server through DNS rebinding.
       const hostHeader = String(req.headers.host ?? "").replace(/:\d+$/, "");
-      if (loopbackOnly && !isLoopbackHost(hostHeader)) return send(res, 403, { error: "Forbidden host." });
+      if (loopbackOnly && !isLoopbackHost(hostHeader) && !publicHosts.has(lower(req.headers.host))) return send(res, 403, { error: "Forbidden host." });
       const url = new URL(req.url ?? "/", "http://local");
       if (req.method === "GET" && url.pathname === "/") return send(res, 200, PAGE_HTML, "text/html; charset=utf-8");
       if (!url.pathname.startsWith("/api/")) return send(res, 404, { error: "Not found." });
       // A browser sends Origin on cross-site requests: only this page's own origin may call the API.
       const origin = req.headers.origin;
-      if (origin !== undefined && String(origin).toLowerCase() !== `http://${String(req.headers.host ?? "").toLowerCase()}`) {
+      if (origin !== undefined && !originAllowed(origin, req.headers.host)) {
         return send(res, 403, { error: "Forbidden origin." });
       }
       if (!authorized(req)) return send(res, 401, { error: "Missing or wrong token." });

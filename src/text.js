@@ -65,7 +65,8 @@ export function stemEnglish(word) {
 /** Search terms of a text: normalized, stop words removed, lightly stemmed. Numbers are kept. */
 export function terms(text) {
   const out = [];
-  for (const raw of searchKey(text).match(/[\p{L}\p{N}]+/gu) ?? []) {
+  // arabic-kit takes text only; a missing value has no terms.
+  for (const raw of searchKey(String(text ?? "")).match(/[\p{L}\p{N}]+/gu) ?? []) {
     if (STOPWORDS.has(raw)) continue;
     if (/^\p{N}+$/u.test(raw)) {
       out.push(raw);
@@ -81,7 +82,7 @@ export function terms(text) {
 // Control characters (except tab and newline), ANSI escapes and bidi overrides that could
 // change how a terminal or page shows text. Text from documents and models passes through this.
 const ANSI = /\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)?|\x1b[@-_]/g;
-const CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f‪-‮⁦-⁩]/g;
+const CONTROLS = /[\x00-\x08\x0b-\x1f\x7f-\x9f\u202A-\u202E\u2066-\u2069]/g;
 
 /** Text that is safe to print: no terminal escapes, no control characters, no bidi overrides. */
 export function safeText(text) {

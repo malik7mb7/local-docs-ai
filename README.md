@@ -34,15 +34,15 @@ Contracts, HR files and invoices should not go to a cloud service just to answer
 
 ## Requirements
 
-- Node.js 22 or newer. CI runs the tests on Linux and Windows.
+- Node.js 22 or newer on Windows, macOS or Linux. CI runs the tests on all three.
 - A local model server for `ask` and `serve`:
   - [Ollama](https://ollama.com), or
   - any OpenAI-compatible server, such as llama.cpp `llama-server`, LM Studio or vLLM.
 - For PDF files only: `pdftotext` from [Poppler](https://poppler.freedesktop.org). Without it, PDF files are skipped and listed with the reason. All other file types need nothing extra.
 
-`index`, `search` and `list` work with no model at all.
+`index`, `search` and `list` work with no model at all. When the index has embeddings and the embedding server does not answer, `search`, `ask` and `serve` use word search only: `search` and `ask` print a warning, and the `serve` API answer holds the reason in `embeddingError`. `--no-embed` skips the embedding server on purpose.
 
-> **Status:** version 0.1.0. It is not published on npm yet. Run it from a clone of this repository.
+> **Status:** version 0.1.0. It is not published on npm yet. Run it from a clone of this repository. The tests pass in CI on Ubuntu, Windows and macOS with Node.js 22 and 24, against fake model servers; no real model and no real reverse proxy run in CI.
 
 ## Quick start
 
@@ -242,7 +242,7 @@ node bin/local-docs-ai.js ask "<question>" --chat-model <chat model>
 
 - The answer is in the language of the question: Arabic for an Arabic question, English otherwise.
 - `--top-k <n>` sets how many passages are given to the model (default 5).
-- `--json` prints the full result: `status` (`answered`, `not_found` or `empty_index`), the answer, the citations with file, location and text, and the warnings.
+- `--json` prints the full result: `status` (`answered`, `not_found` or `empty_index`), the answer, the citations with file, location and text, the warnings, `usedEmbeddings`, and `embeddingError` when the embedding server did not answer.
 - Exit code 0 means answered. Exit code 3 means the answer is not in your documents. Exit code 1 means an error, for example an empty index.
 
 ### Use an OpenAI-compatible server
@@ -331,6 +331,14 @@ local-docs-ai: Listening on 0.0.0.0 makes the page reachable from other machines
 
 The page then asks for the token, and API calls must send `Authorization: Bearer <token>`. The page uses plain HTTP. On a network you do not trust, put it behind a reverse proxy with HTTPS. Prefer `LOCAL_DOCS_AI_TOKEN` to `--token`, because other users of the machine can see command-line flags in the process list.
 
+**Behind a reverse proxy with HTTPS.** Give the address users open with `--public-origin`, once per address:
+
+```bash
+node bin/local-docs-ai.js serve --public-origin https://docs.example.org --chat-model <chat model>
+```
+
+That address is then allowed as `Origin`, and its host name as `Host`, whether the proxy sends its own `Host` (the nginx default) or passes the users' host name on (`proxy_set_header Host $host;`). Requests from any other site are still refused. The value must be a scheme and a host name, with an optional port and no path. Without `--public-origin`, an `https` page is accepted only when its host and port equal the `Host` header that reaches the server.
+
 ### Check your setup
 
 `check` shows the index and tests the model servers.
@@ -374,7 +382,7 @@ Model servers:
   --chat-provider, --chat-url   Use a different server for chat
   --embed-model <name>          Embedding model for "index" (for example bge-m3). Optional
   --embed-provider, --embed-url Use a different server for embeddings
-  --no-embed                    Build the index without embeddings
+  --no-embed                    index: build without embeddings. search, ask, serve: use word search only
   --api-key-env <NAME>          Read a server key from this environment variable (default: LOCAL_DOCS_AI_API_KEY)
   --allow-lan                   Allow a model server on your local network (for example a NAS)
   --allow-remote                Allow any model server. Your documents will leave this machine
@@ -390,6 +398,8 @@ Other options:
   --host <address>              Address for "serve" (default: 127.0.0.1)
   --port <n>                    Port for "serve" (default: 8765)
   --token <secret>              Token for "serve" (or LOCAL_DOCS_AI_TOKEN). Needed when --host is not local
+  --public-origin <url>         For "serve" behind a reverse proxy: the address users open, such as
+                                https://docs.example.org. Can be given more than once
   --json                        Print JSON
   -h, --help                    Show this help
   -v, --version                 Show the version
@@ -491,8 +501,8 @@ The index file `.local-docs-ai/index.json` holds the text of every passage and t
 
 ### The web page
 
-- It listens on `127.0.0.1` by default and refuses requests whose `Host` header is not local, which blocks DNS rebinding from a web page.
-- An API request with an `Origin` header from another site is refused, so other web pages open in your browser cannot call it.
+- It listens on `127.0.0.1` by default and refuses requests whose `Host` header is not local or the host of a `--public-origin` address, which blocks DNS rebinding from a web page.
+- An API request with an `Origin` header from another site is refused, so other web pages open in your browser cannot call it. The page's own address is accepted over `http` and `https`, and so are the addresses given with `--public-origin`.
 - Any other address needs a token of at least 16 characters. The token is compared in constant time.
 - The page loads no external files. A strict Content Security Policy allows only its own script and style.
 
@@ -502,6 +512,7 @@ Report security problems as described in [SECURITY.md](SECURITY.md).
 
 - **No OCR.** Scanned PDFs have no text layer and are skipped with a note. Run OCR first and index the result.
 - **PDF text order.** PDF text comes from `pdftotext`. For some Arabic PDFs the extracted words or lines come out in the wrong order, and then search and citations suffer. Check with `search` before you rely on a PDF.
+- **Word files: only the main text is read.** Footnotes, endnotes, headers, footers and comments in `.docx` files are not indexed, so text that is only there gives `Not found in your documents.`
 - **Not supported:** `.doc`, `.xlsx`, `.pptx`, `.odt` and images. Save them as `.docx`, `.csv`, `.pdf` or text first.
 - **Answer quality depends on your local model.** Small models may miss answers that are in the passages, or answer "not found" too often.
 - **Cross-language questions need embeddings.** With word search only, an English question does not find an Arabic passage. For example, `search "sick leave"` on the example files says `Not found in your documents.`, while the Arabic file mentions `الإجازة المرضية`. Index with `--embed-model bge-m3` for this.

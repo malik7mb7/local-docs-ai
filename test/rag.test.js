@@ -362,7 +362,7 @@ test("review: headings and text with control characters are cleaned for every fo
   const { index } = await buildIndex([dir]);
   const all = JSON.stringify(index.chunks);
   assert.doesNotMatch(all, /\\u001b|\\u0007|\\u202e/i);
-  for (const c of index.chunks) assert.doesNotMatch(formatLocation(c) + (c.heading ?? ""), /[\x00-\x08\x0b-\x1f‪-‮]/);
+  for (const c of index.chunks) assert.doesNotMatch(formatLocation(c) + (c.heading ?? ""), /[\x00-\x08\x0b-\x1f\u202A-\u202E]/);
 });
 
 test("review: an existing .gitignore in the index folder is not overwritten", async (t) => {
@@ -409,4 +409,21 @@ test("review: re-indexing many unchanged files stays fast", async (t) => {
   const { report } = await buildIndex([dir], { previous: first.index, chunkChars: 200 });
   assert.equal(report.reused.length, 400);
   assert.ok(performance.now() - t0 < 5000);
+});
+
+test("keepCitedSentences keeps list numbers and does not split after abbreviations", () => {
+  const ids = ["S1", "S2"];
+  assert.deepEqual(parseReply("1. Laptops can be returned within 14 days. [S1]\n2. Phones can be returned within 30 days. [S1]", ids), {
+    found: true,
+    text: "1. Laptops can be returned within 14 days. [S1]\n2. Phones can be returned within 30 days. [S1]",
+    cited: ["S1"],
+    omitted: 0,
+  });
+  assert.deepEqual(keepCitedSentences("Dr. Salem approved 21 days of leave. [S1]"), { text: "Dr. Salem approved 21 days of leave. [S1]", omitted: 0 });
+  assert.deepEqual(keepCitedSentences("The fee is 5 JOD, e.g. for laptops. [S1]"), { text: "The fee is 5 JOD, e.g. for laptops. [S1]", omitted: 0 });
+  assert.deepEqual(keepCitedSentences("Ask the office, i.e. the HR team. [S2]"), { text: "Ask the office, i.e. the HR team. [S2]", omitted: 0 });
+  assert.deepEqual(keepCitedSentences("See form No. 7 for this. [S1]"), { text: "See form No. 7 for this. [S1]", omitted: 0 });
+  assert.deepEqual(keepCitedSentences("It costs 3 JOD. the fee is paid in cash. [S1]"), { text: "It costs 3 JOD. the fee is paid in cash. [S1]", omitted: 0 });
+  assert.deepEqual(keepCitedSentences("2) Phones within 30 days. [S1]"), { text: "2) Phones within 30 days. [S1]", omitted: 0 });
+  assert.deepEqual(keepCitedSentences("I am not sure. Laptops within 14 days. [S1]"), { text: "Laptops within 14 days. [S1]", omitted: 1 });
 });

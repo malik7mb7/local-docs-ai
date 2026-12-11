@@ -46,13 +46,15 @@ function dot(a, b) {
 }
 
 /**
- * Search the index. Returns { hits, queryTerms, usedEmbeddings }.
+ * Search the index. Returns { hits, queryTerms, usedEmbeddings, embeddingError }.
+ * When the embedding server fails, the search uses words only and embeddingError holds the reason.
+ * options.useEmbeddings: false skips the embedding server.
  * Each hit: { chunk, index (chunk number), score, bm25, matched, similarity }.
  * options.embedding overrides the stored embedding settings (for example a different URL).
  */
 export async function search(index, query, options = {}) {
   const o = { ...DEFAULTS, ...Object.fromEntries(Object.entries(options).filter(([, v]) => v !== undefined)) };
-  const empty = { hits: [], queryTerms: [], usedEmbeddings: false };
+  const empty = { hits: [], queryTerms: [], usedEmbeddings: false, embeddingError: null };
   if (!index || index.chunks.length === 0) return empty;
   const p = prepare(index);
   const queryTerms = [...new Set(terms(query))];
@@ -81,14 +83,23 @@ export async function search(index, query, options = {}) {
   // Meaning match: cosine similarity with the question's embedding.
   let semantic = [];
   let usedEmbeddings = false;
+  let embeddingError = null;
   if (p.vectors && index.embedding && options.useEmbeddings !== false) {
     const settings = { ...index.embedding, ...(options.embedding ?? {}) };
-    const [q] = await embed([query], { ...settings, apiKey: options.apiKey, policy: options.policy, kind: "query" });
-    if (index.embedding.dims && q.length !== index.embedding.dims) {
+    let q = null;
+    try {
+      [q] = await embed([query], { ...settings, apiKey: options.apiKey, policy: options.policy, kind: "query" });
+    } catch (e) {
+      // Word search still works without the embedding server: fall back and say why.
+      embeddingError = e.message;
+    }
+    if (q && index.embedding.dims && q.length !== index.embedding.dims) {
       throw new Error(`The embedding model returned ${q.length} numbers per text, but the index was built with ${index.embedding.dims}. Use the same model, or run index again.`);
     }
-    usedEmbeddings = true;
-    semantic = p.vectors.map((v, i) => ({ i, similarity: v ? dot(v, q) : -1 })).sort((a, b) => b.similarity - a.similarity || a.i - b.i);
+    if (q) {
+      usedEmbeddings = true;
+      semantic = p.vectors.map((v, i) => ({ i, similarity: v ? dot(v, q) : -1 })).sort((a, b) => b.similarity - a.similarity || a.i - b.i);
+    }
   }
 
   // Merge the two rankings by reciprocal rank fusion; keep passages that clear either floor.
@@ -116,5 +127,5 @@ export async function search(index, query, options = {}) {
     .filter((e) => e.matched >= need || (e.similarity !== null && e.similarity >= o.minSimilarity))
     .sort((a, b) => b.score - a.score || a.index - b.index)
     .slice(0, o.topK);
-  return { hits, queryTerms, usedEmbeddings };
+  return { hits, queryTerms, usedEmbeddings, embeddingError };
 }
